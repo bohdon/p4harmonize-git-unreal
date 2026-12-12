@@ -658,22 +658,18 @@ class P4SegmentUtil(object):
             DST_LOG.error(f"Invalid segment pattern '{pattern}': {entry}")
             return
 
-        # create a changelist for the pattern
-        change_id = self.p4util.create_changelist(f"P4 Harmonize Segment re:{pattern}")
-
         # p4 opened lists files opened in the current client.
-        opened = self.p4util.run(["opened"], True)
+        opened = self.p4util.run(["opened"], True) or []
 
         # Normalize opened entries: p4 returns dicts with 'clientFile' for tagged output
+        text_types = ("text", "utf8", "utf16", "unicode")
         text_entries = []
         for entry in opened:
             if isinstance(entry, dict) and "clientFile" in entry:
-                text_entries.append(entry)
                 file_type = entry.get("type")
-                if not file_type:
+                if not file_type or not any(t in file_type for t in text_types):
                     continue
-                if not file_type.startswith("text") and not file_type.startswith("utf-8"):
-                    continue
+                text_entries.append(entry)
             elif isinstance(entry, str):
                 # untagged output is harder to parse; for safety skip it
                 DST_LOG.debug(f"Skipping untagged opened entry: {entry}")
@@ -695,33 +691,29 @@ class P4SegmentUtil(object):
         matches = []
         for entry in text_entries:
             client_path = entry.get("clientFile").replace(f"//{segment_cfg['p4client']}/", f"{client_root}/")
-            if not client_path:
-                continue
-            if not os.path.exists(client_path):
+            if not client_path or not os.path.exists(client_path):
                 continue
 
             # Prefer reading the workspace file if available, else skip.
-            content = None
-            if os.path.exists(client_path):
-                try:
-                    with open(client_path, "rb") as fh:
-                        # decode as utf-8 ignoring errors (pattern likely ascii/utf8)
-                        content = fh.read().decode("utf-8", errors="ignore")
-                except OSError:
-                    content = None
-
-            if content is None:
+            file_type = entry.get("type", "")
+            encoding = "utf-16" if "utf16" in file_type else "utf-8"
+            try:
+                with open(client_path, "rb") as fh:
+                    content = fh.read().decode(encoding, errors="ignore")
+            except OSError:
                 DST_LOG.debug(f"Unable to read content for opened file: {client_path}")
                 continue
 
             if regex.search(content):
-                # p4 reopen -c <cl> <file>
-                self.p4util.run(["reopen", "-c", change_id, client_path])
                 matches.append(client_path)
 
         if not matches:
             DST_LOG.info("No opened files matched segment pattern; nothing to move")
             return
+
+        # create a changelist for the pattern and move matched files
+        change_id = self.p4util.create_changelist(f"P4 Harmonize Segment re:{pattern}")
+        self.p4util.cmd_batch(["reopen", "-c", change_id], matches, "p4harmonize_git_reopen_")
 
         DST_LOG.info(f"Found {len(matches)} opened files matching pattern {pattern}; moved to changelist {change_id}")
 
