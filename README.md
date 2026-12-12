@@ -48,6 +48,8 @@ $ p4harmonize-git-ue run
 
 - All differences between the git repo and p4 stream will be staged to a changelist.
 - Review and submit!
+- Optional `ignore = [...]` fnmatch pattern lists can be set under `[source]` or `[destination]` to override the defaults.
+- Run `p4harmonize-git-ue config` to print the active config file, or pass `-h` on any command for all options.
 
 ## Cleaning and Re-running
 
@@ -56,6 +58,26 @@ $ p4harmonize-git-ue run
 
 ```bash
 $ p4harmonize-git-ue clean
+```
+
+## Segmenting Changelists
+
+- Use `segment` to search opened text files for a regex pattern and move them into separate changelists.
+- Add a `[segment]` section in `config.toml` (and optionally pass a pattern override):
+
+> Useful to isolate studio-modified files marked with a custom comment/tag during merge.
+
+```toml
+[segment]
+p4port = "perforce:1666"
+p4user = "bsayre"
+p4client = "bsayre_my-machine_MyGame"
+pattern = "MY_STUDIO_PATCH"
+```
+
+```bash
+$ p4harmonize-git-ue segment
+$ p4harmonize-git-ue segment "custom.*regex"
 ```
 
 ## How it works
@@ -72,6 +94,12 @@ $ p4harmonize-git-ue clean
   checks.
 
 > Nothing is ever submitted automatically, review and submit after running the tool.
+
+## Tests
+
+```shell
+uv run -m unittest
+```
 
 ## TODO
 
