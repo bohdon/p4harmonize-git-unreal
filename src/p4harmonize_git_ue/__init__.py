@@ -422,15 +422,14 @@ class P4HarmonizeGit(object):
     def list_git_files(self) -> list[GitFile]:
         git_dir = self.config["source"]["root"]
         g = git.cmd.Git(git_dir)
-        paths = g.ls_tree(["-r", "--name-only", "HEAD"]).split("\n")
-        result = [GitFile(git_dir, p) for p in paths]
-        return result
+        output = g.ls_tree(["-r", "-z", "--name-only", "HEAD"])
+        paths = [p for p in output.split("\0") if p]
+        return [GitFile(git_dir, p) for p in paths]
 
     def git_describe(self) -> str:
         git_dir = self.config["source"]["root"]
         g = git.cmd.Git(git_dir)
-        # TODO: it's possible this may fail if there's no tags
-        return g.describe(["--tags", "--long"])
+        return g.describe(["--tags", "--long", "--always"])
 
     def list_p4_files(self, depot_path: str) -> list[P4File]:
         args = [
