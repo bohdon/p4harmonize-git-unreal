@@ -24,7 +24,7 @@ from xml.etree import ElementTree
 
 import click
 import git
-from P4 import P4
+from P4 import P4, P4Exception
 
 LOG = logging.getLogger("main")
 logging.basicConfig(level=logging.DEBUG, format="%(message)s")
@@ -114,31 +114,44 @@ class P4Util(object):
     """
 
     @classmethod
-    def from_config(cls, config: dict, dry_run=False) -> P4Util:
+    def from_config(cls, config: dict, dry_run=False, log: logging.Logger = LOG) -> P4Util:
         """
         Create a P4 connection from a config containing at least 'p4port', 'p4user', and 'p4client' keys
         """
-        util = cls(dry_run=dry_run)
+        util = cls(dry_run=dry_run, log=log)
         util.p4.port = config["p4port"]
         util.p4.user = config["p4user"]
         util.p4.client = config["p4client"]
         util.connect()
         return util
 
-    def __init__(self, dry_run=False):
+    def __init__(self, dry_run=False, log: logging.Logger = LOG):
         self.p4 = P4()
-        self.log = LOG
+        self.log = log
         self.dry_run = dry_run
 
     def get_dry_run_msg(self, always_run=False) -> str:
         return " (skipped for dry-run)" if self.dry_run and not always_run else ""
 
+    def _connection_info(self) -> str:
+        return f"port={self.p4.port}, user={self.p4.user}, client={self.p4.client}"
+
+    def _handle_p4_error(self, exc: P4Exception):
+        conn = self._connection_info()
+        errors = getattr(exc, "errors", None) or [str(exc)]
+        for err in errors:
+            self.log.error(f"P4 error ({conn}): {str(err).strip()}")
+        sys.exit(1)
+
     def connect(self):
-        self.p4.connect()
+        try:
+            self.p4.connect()
+        except P4Exception as e:
+            self._handle_p4_error(e)
         self.p4.exception_level = P4.RAISE_ERRORS
 
         if not self.p4.connected():
-            self.log.error("Failed to create P4 connection")
+            self.log.error(f"Failed to create P4 connection ({self._connection_info()})")
             sys.exit(1)
 
     def run(self, args, always_run=False) -> list | None:
@@ -147,7 +160,10 @@ class P4Util(object):
         """
         self.log.info(f"p4 {' '.join(args)}{self.get_dry_run_msg(always_run)}")
         if not self.dry_run or always_run:
-            result = self.p4.run(*args)
+            try:
+                result = self.p4.run(*args)
+            except P4Exception as e:
+                self._handle_p4_error(e)
         else:
             result = None
         for warning in self.p4.warnings:
@@ -158,7 +174,15 @@ class P4Util(object):
         args = ["p4", "-p", self.p4.port, "-c", self.p4.client, "-u", self.p4.user] + args
         self.log.info(f"{subprocess.list2cmdline(args)}{self.get_dry_run_msg(always_run)}")
         if not self.dry_run or always_run:
-            return subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            result = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            if result.returncode != 0:
+                err_msg = result.stderr.strip() or result.stdout.strip() or f"exit code {result.returncode}"
+                self.log.error(f"P4 command failed ({self._connection_info()}): {err_msg}")
+                sys.exit(result.returncode)
+            if result.stderr:
+                for line in result.stderr.strip().splitlines():
+                    self.log.warning(line)
+            return result
         return None
 
     def cmd_batch(self, args, files: Iterable[str], prefix: str, always_run=False):
@@ -172,9 +196,10 @@ class P4Util(object):
                 tmp.writelines([f"{f}\n" for f in files])
                 tmp.flush()
                 tmp.close()
-                self.cmd(["-x", tmp_path, *args])
+                return self.cmd(["-x", tmp_path, *args])
         else:
             self.log.info(f"p4 -x ... {subprocess.list2cmdline(args)}{self.get_dry_run_msg()}")
+            return None
 
     def create_client(self, name: str, root: str, stream: str):
         self.log.info(f"Creating p4 client {name}")
@@ -188,7 +213,10 @@ class P4Util(object):
         client["SubmitOptions"] = "leaveunchanged"
         self.log.info(f"p4 client -i ... {self.get_dry_run_msg()}")
         if not self.dry_run:
-            self.p4.save_client(client)
+            try:
+                self.p4.save_client(client)
+            except P4Exception as e:
+                self._handle_p4_error(e)
 
     def create_changelist(self, description: str) -> str:
         """
@@ -198,9 +226,12 @@ class P4Util(object):
         if self.dry_run:
             return "0"
 
-        change_spec = self.p4.fetch_change()
-        change_spec["Description"] = description
-        result = self.p4.save_change(change_spec)
+        try:
+            change_spec = self.p4.fetch_change()
+            change_spec["Description"] = description
+            result = self.p4.save_change(change_spec)
+        except P4Exception as e:
+            self._handle_p4_error(e)
 
         # Result can be a list or string, parse out the changelist number
         out = " ".join([str(x) for x in result]) if isinstance(result, (list, tuple)) else str(result)
@@ -374,10 +405,9 @@ class P4HarmonizeGit(object):
 
     def ensure_p4_connection(self):
         if self._p4util is None:
-            self._p4util = P4Util.from_config(self.config["destination"], dry_run=self.dry_run)
-            self._p4util.log = DST_LOG
+            self._p4util = P4Util.from_config(self.config["destination"], dry_run=self.dry_run, log=DST_LOG)
             # also gather p4 info for case-sensitive checks
-            self.p4_info = self._p4util.p4.run_info()[0]
+            self.p4_info = self._p4util.run(["info"], always_run=True)[0]
 
     def is_p4_case_sensitive(self) -> bool:
         self.ensure_p4_connection()
@@ -639,8 +669,7 @@ class P4SegmentUtil(object):
 
     def ensure_p4_connection(self):
         if self._p4util is None:
-            self._p4util = P4Util.from_config(self.config["segment"], dry_run=self.dry_run)
-            self._p4util.log = DST_LOG
+            self._p4util = P4Util.from_config(self.config["segment"], dry_run=self.dry_run, log=DST_LOG)
 
     def segment(self, pattern: str = None):
         """
