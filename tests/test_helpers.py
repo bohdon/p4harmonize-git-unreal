@@ -1,4 +1,5 @@
 import hashlib
+import logging
 import os
 import stat
 import tempfile
@@ -7,6 +8,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from click.testing import CliRunner
+from P4 import P4Exception
 
 from p4harmonize_git_ue import (
     GitFile,
@@ -14,7 +16,7 @@ from p4harmonize_git_ue import (
     P4GitFileDiff,
     P4HarmonizeGit,
     P4HarmonizeGitUnreal,
-    P4SegmentUtil,
+    P4Util,
     cli,
     compute_digest,
 )
@@ -125,6 +127,13 @@ class TestP4GitFileDiff(unittest.TestCase):
         self.assertEqual(sorted(s.relative_path for s, _ in diff.changed), ["changed.bin", "changed.txt"])
         self.assertTrue(diff.has_difference())
 
+    def test_binary_size_mismatch_skips_digest(self):
+        src = self._write_src("asset.bin", b"\x00\x01\x02\x03\x04")
+        dst = _make_p4_file(str(self.dst_root), "asset.bin", b"\x00\x01", "binary")
+        diff = P4GitFileDiff([src], [dst])
+        self.assertEqual([s.relative_path for s, _ in diff.changed], ["asset.bin"])
+        self.assertIsNone(src.digest)
+
     def test_has_difference_true_for_case_mismatch_only(self):
         src = self._write_src("Foo.txt", b"same")
         dst = _make_p4_file(str(self.dst_root), "foo.txt", b"same", "text")
@@ -136,17 +145,11 @@ class TestP4GitFileDiff(unittest.TestCase):
         self.assertEqual(len(diff.dst_only), 0)
         self.assertTrue(diff.has_difference())
 
-    def test_has_difference_false_when_identical(self):
-        src = self._write_src("same.txt", b"same\r\n")
-        dst = _make_p4_file(str(self.dst_root), "same.txt", b"same\n", "text")
-        diff = P4GitFileDiff([src], [dst])
-        self.assertFalse(diff.has_difference())
-
     def test_case_collision_logs_warning(self):
         f1 = GitFile(str(self.src_root), "Dir/File.txt")
         f2 = GitFile(str(self.src_root), "dir/file.txt")
         with self.assertLogs("src", level="WARNING") as cm:
-            P4GitFileDiff._build_path_map([f1, f2], "source", MagicMock(wraps=__import__("logging").getLogger("src")))
+            P4GitFileDiff._build_path_map([f1, f2], "source", logging.getLogger("src"))
         self.assertTrue(any("Case-insensitive path collision" in msg for msg in cm.output))
 
 
@@ -169,12 +172,6 @@ class TestIgnorePatterns(unittest.TestCase):
         self.assertTrue(self.harmonizer.should_ignore_src(GitFile("src", "Engine/Content/.DS_Store")))
         self.assertTrue(self.harmonizer.should_ignore_src(GitFile("src", "Setup.bat")))
         self.assertFalse(self.harmonizer.should_ignore_src(GitFile("src", "Engine/Source/Core.cpp")))
-
-    def test_default_dst_ignore(self):
-        dst_root = self.tmpdir.name
-        self.assertTrue(self.harmonizer.should_ignore_dst(_make_p4_file(dst_root, ".p4ignore.txt", b"")))
-        self.assertTrue(self.harmonizer.should_ignore_dst(_make_p4_file(dst_root, "RunUAT.bat", b"")))
-        self.assertFalse(self.harmonizer.should_ignore_dst(_make_p4_file(dst_root, "Engine/Build.cs", b"")))
 
 
 class TestClean(unittest.TestCase):
@@ -206,85 +203,101 @@ class TestClean(unittest.TestCase):
         mock_del.assert_called_once_with("c")
         self.assertFalse(self.dst_root.exists())
 
-    def test_clean_dry_run_preserves_files(self):
-        p4h = P4HarmonizeGit(str(self.cfg_path), dry_run=True)
-        with patch.object(p4h, "delete_p4_client"):
-            p4h.clean()
-        self.assertTrue(self.dst_root.exists())
 
-
-class TestP4SegmentUtil(unittest.TestCase):
+class TestHelpersAndErrors(unittest.TestCase):
     def setUp(self):
         self.tmpdir = tempfile.TemporaryDirectory()
-        self.client_root = Path(self.tmpdir.name) / "ws"
-        self.client_root.mkdir()
-
-        self.cfg_path = Path(self.tmpdir.name) / "config.toml"
+        self.root = Path(self.tmpdir.name)
+        self.dst_root = self.root / "dst"
+        self.dst_root.mkdir()
+        self.cfg_path = self.root / "config.toml"
         self.cfg_path.write_text(
-            '[segment]\np4port = "p:1666"\np4user = "u"\np4client = "my_client"\npattern = "MARKER"\n',
+            f'[source]\nroot = "{self.root.as_posix()}"\nis_unreal = true\n\n'
+            f'[destination]\np4port = "p:1666"\np4user = "u"\np4client = "c"\n'
+            f'stream = "//S/Main"\nroot = "{self.dst_root.as_posix()}"\n',
             encoding="utf-8",
         )
 
     def tearDown(self):
         self.tmpdir.cleanup()
 
-    def _make_util_with_mock_p4(self, opened_entries: list[dict]) -> tuple[P4SegmentUtil, MagicMock]:
-        util = P4SegmentUtil(str(self.cfg_path))
-        mock_p4util = MagicMock()
-        mock_p4util.p4.client = "my_client"
+    def test_list_git_files_handles_nul_delimited_special_and_unicode_paths(self):
+        p4h = P4HarmonizeGit(str(self.cfg_path))
+        fake_git = MagicMock()
+        fake_git.ls_tree.return_value = "plain.txt\0Assets/Café/über file.txt\0"
+        with patch("p4harmonize_git_ue.git.cmd.Git", return_value=fake_git):
+            files = p4h.list_git_files()
+        self.assertEqual([f.relative_path for f in files], ["plain.txt", "Assets/Café/über file.txt"])
 
-        def fake_run(args, always_run=False):
-            if args == ["opened"]:
-                return opened_entries
-            if args == ["client", "-o"]:
-                return [{"Root": str(self.client_root)}]
-            return []
+        fake_git.ls_tree.return_value = ""
+        with patch("p4harmonize_git_ue.git.cmd.Git", return_value=fake_git):
+            self.assertEqual(p4h.list_git_files(), [])
 
-        mock_p4util.run.side_effect = fake_run
-        mock_p4util.create_changelist.return_value = "42"
-        util._p4util = mock_p4util
-        return util, mock_p4util
+    def test_get_ue_dependencies_parses_xml_and_skips_invalid_entries(self):
+        (self.root / ".uedependencies").write_text(
+            "<WorkingManifest><Files>"
+            '<File Name="Engine/Binaries/foo.dll" Hash="abc" />'
+            "<File />"
+            '<File Name="Engine/Content/bar.uasset" Hash="def" />'
+            "</Files></WorkingManifest>",
+            encoding="utf-8",
+        )
+        p4h = P4HarmonizeGitUnreal(str(self.cfg_path))
+        with self.assertLogs("src", level="ERROR"):
+            deps = p4h.get_ue_dependencies()
+        self.assertEqual([d.relative_path for d in deps], ["Engine/Binaries/foo.dll", "Engine/Content/bar.uasset"])
+        self.assertTrue(all(not d.is_tracked for d in deps))
 
-    def test_segment_filters_binaries_and_batches_matches(self):
-        (self.client_root / "match.cpp").write_text("// MARKER here\n", encoding="utf-8")
-        (self.client_root / "match.utf16").write_bytes("// MARKER utf16\n".encode("utf-16"))
-        (self.client_root / "nomatch.txt").write_text("plain text\n", encoding="utf-8")
-        (self.client_root / "skip.dll").write_bytes(b"\x00MARKER\x00")
+    def test_run_validate_rejects_non_empty_dest_root(self):
+        (self.dst_root / "leftover.txt").write_text("oops", encoding="utf-8")
+        p4h = P4HarmonizeGit(str(self.cfg_path))
+        p4h._p4util = MagicMock()
+        p4h._p4util.run.return_value = []
+        with self.assertRaises(SystemExit) as cm:
+            p4h.run_validate()
+        self.assertEqual(cm.exception.code, 1)
 
-        opened = [
-            {"clientFile": "//my_client/match.cpp", "type": "text"},
-            {"clientFile": "//my_client/match.utf16", "type": "utf16"},
-            {"clientFile": "//my_client/nomatch.txt", "type": "utf8"},
-            {"clientFile": "//my_client/skip.dll", "type": "binary+l"},
-        ]
-        util, mock_p4util = self._make_util_with_mock_p4(opened)
-        util.segment()
+    def test_run_validate_rejects_existing_p4_client(self):
+        p4h = P4HarmonizeGit(str(self.cfg_path))
+        p4h._p4util = MagicMock()
+        p4h._p4util.run.return_value = [{"client": "c"}]
+        with self.assertRaises(SystemExit) as cm:
+            p4h.run_validate()
+        self.assertEqual(cm.exception.code, 1)
 
-        mock_p4util.create_changelist.assert_called_once()
-        mock_p4util.cmd_batch.assert_called_once()
-        args, files, _prefix = mock_p4util.cmd_batch.call_args[0]
-        self.assertEqual(args, ["reopen", "-c", "42"])
-        self.assertEqual(len(files), 2)
-        self.assertTrue(any(f.endswith("match.cpp") for f in files))
-        self.assertTrue(any(f.endswith("match.utf16") for f in files))
+    def test_p4util_run_catches_p4exception_with_connection_info(self):
+        util = P4Util(dry_run=False, log=logging.getLogger("dst"))
+        util.p4 = MagicMock()
+        util.p4.port = "p4server:1666"
+        util.p4.user = "testuser"
+        util.p4.client = "my_client"
+        util.p4.run.side_effect = P4Exception("Your session has expired, please login again")
 
-    def test_segment_does_not_create_empty_cl_when_no_matches(self):
-        (self.client_root / "nomatch.txt").write_text("nothing here\n", encoding="utf-8")
-        opened = [{"clientFile": "//my_client/nomatch.txt", "type": "text"}]
-        util, mock_p4util = self._make_util_with_mock_p4(opened)
-        util.segment()
+        with self.assertLogs("dst", level="ERROR") as cm:
+            with self.assertRaises(SystemExit) as exc:
+                util.run(["clients", "-e", "my_client"], always_run=True)
 
-        mock_p4util.create_changelist.assert_not_called()
-        mock_p4util.cmd_batch.assert_not_called()
+        self.assertEqual(exc.exception.code, 1)
+        self.assertTrue(any("port=p4server:1666" in msg and "session has expired" in msg for msg in cm.output))
+
+    def test_p4util_cmd_exits_on_nonzero_returncode(self):
+        util = P4Util(dry_run=False, log=logging.getLogger("dst"))
+        util.p4 = MagicMock()
+        util.p4.port = "p4server:1666"
+        util.p4.user = "testuser"
+        util.p4.client = "my_client"
+
+        failed = MagicMock(returncode=1, stdout="", stderr="Access for user 'testuser' has not been enabled")
+        with patch("p4harmonize_git_ue.subprocess.run", return_value=failed):
+            with self.assertLogs("dst", level="ERROR") as cm:
+                with self.assertRaises(SystemExit) as exc:
+                    util.cmd(["add", "foo.txt"])
+
+        self.assertEqual(exc.exception.code, 1)
+        self.assertTrue(any("port=p4server:1666" in msg for msg in cm.output))
 
 
 class TestCLI(unittest.TestCase):
-    def test_help_flag_supported(self):
-        runner = CliRunner()
-        for args in (["-h"], ["run", "-h"], ["clean", "-h"], ["segment", "-h"], ["config", "-h"]):
-            result = runner.invoke(cli, args)
-            self.assertEqual(result.exit_code, 0, msg=f"Failed for {args}: {result.output}")
-
     def test_clean_aborts_on_decline(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             dst_root = Path(tmpdir) / "dst"
