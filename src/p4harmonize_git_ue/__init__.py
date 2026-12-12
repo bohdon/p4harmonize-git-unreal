@@ -777,7 +777,8 @@ class P4HarmonizeGitUnreal(P4HarmonizeGit):
         "Setup.bat",
         "Setup.command",
         "Setup.sh",
-        "*.DS_Store/*",
+        ".DS_Store",
+        "*/.DS_Store",
     ]
 
     default_dst_ignore = [
@@ -794,9 +795,7 @@ class P4HarmonizeGitUnreal(P4HarmonizeGit):
         Update Unreal Git dependencies.
         """
         super().pre_run()
-
-        if not self.dry_run:
-            self.update_ue_dependencies()
+        self.update_ue_dependencies()
 
     def get_src_files(self):
         src_files = super().get_src_files()
@@ -809,14 +808,23 @@ class P4HarmonizeGitUnreal(P4HarmonizeGit):
         """
         Run GitDependencies.exe for an UnrealEngine repo.
         """
-        git_deps_exe = os.path.join(self.config["source"]["root"], self.git_dependencies_path)
+        src_root = self.config["source"]["root"]
+        git_deps_exe = os.path.join(src_root, self.git_dependencies_path)
         if not os.path.isfile(git_deps_exe):
             SRC_LOG.error(f"GitDependencies.exe not found: {git_deps_exe}")
             sys.exit(1)
 
         args = [git_deps_exe]
-        SRC_LOG.info(f"Running {subprocess.list2cmdline(args)}")
-        return subprocess.run(args)
+        dry_run_msg = " (skipped for dry-run)" if self.dry_run else ""
+        SRC_LOG.info(f"Running {subprocess.list2cmdline(args)}{dry_run_msg}")
+        if self.dry_run:
+            return None
+
+        result = subprocess.run(args, cwd=src_root)
+        if result.returncode != 0:
+            SRC_LOG.error(f"GitDependencies.exe failed with exit code {result.returncode}")
+            sys.exit(result.returncode)
+        return result
 
     def get_ue_dependencies(self) -> list[GitFile]:
         """
