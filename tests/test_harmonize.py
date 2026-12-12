@@ -260,6 +260,7 @@ class TestHarmonize(unittest.TestCase):
 
         # 1. Initial harmonize -> all files added
         p4h = P4HarmonizeGit(str(cfg))
+        self.assertIsNone(p4h.get_latest_dst_change())
         p4h.run()
 
         opened = server.list_opened(client)
@@ -273,6 +274,9 @@ class TestHarmonize(unittest.TestCase):
         self.assertFalse(dst_root.exists())
 
         p4h2 = P4HarmonizeGit(str(cfg))
+        latest = p4h2.get_latest_dst_change()
+        self.assertIsNotNone(latest)
+        self.assertIn("P4 Harmonize v1.0.0-", latest["desc"])
         p4h2.run()
         self.assertEqual(server.list_opened(client), [])
 

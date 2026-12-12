@@ -464,6 +464,11 @@ class P4HarmonizeGit(object):
         g = git.cmd.Git(git_dir)
         return g.describe(["--tags", "--long", "--always"])
 
+    def get_latest_dst_change(self) -> dict | None:
+        p4_stream = self.config["destination"]["stream"]
+        changes = self.p4util.run(["changes", "-m", "1", "-s", "submitted", "-l", f"{p4_stream}/..."], always_run=True)
+        return changes[0] if changes else None
+
     def list_p4_files(self, depot_path: str) -> list[P4File]:
         args = [
             "fstat",
@@ -884,7 +889,6 @@ class P4HarmonizeGitUnreal(P4HarmonizeGit):
 
 
 def confirm_operation(
-    title: str,
     details: list[tuple[str, str] | tuple[str, str, logging.Logger]],
     prompt: str = "Continue?",
     default: bool = True,
@@ -895,11 +899,14 @@ def confirm_operation(
     Print a summary of important config values and ask for confirmation
     unless skipped via --yes or --dry-run.
     """
-    LOG.info(title)
     for item in details:
-        label, value = item[0], item[1]
-        log = item[2] if len(item) > 2 else LOG
-        log.info(f"  {label}: {value}")
+        if len(item) == 3:
+            label, value, log = item
+        else:
+            label, value = item
+            log = LOG
+        log.info(f"{label}: {value}")
+    click.echo("")
     if not yes and not dry_run:
         if not click.confirm(prompt, default=default):
             LOG.info("Aborted.")
@@ -943,17 +950,30 @@ def run(config_file: str, dry_run=False, yes=False, log_file: str | None = None)
     config = load_toml_config(config_file)
     is_unreal = config["source"].get("is_unreal", False)
 
+    harmonize_cls = P4HarmonizeGitUnreal if is_unreal else P4HarmonizeGit
+    p4h = harmonize_cls(config_file, dry_run=dry_run)
+
+    git_desc = p4h.git_describe()
+    latest_change = p4h.get_latest_dst_change()
+    if latest_change:
+        desc_lines = latest_change.get("desc", "").strip().splitlines()
+        desc_summary = desc_lines[0] if desc_lines else "<no description>"
+        latest_cl_str = f"CL {latest_change['change']} {desc_summary}"
+    else:
+        latest_cl_str = "<none>"
+
     dst = config["destination"]
     confirm_operation(
-        "Harmonize configuration:",
         [
             ("Config", Path(config_file).resolve().as_posix()),
             ("Source", f"{Path(config['source']['root']).as_posix()} (unreal={is_unreal})", SRC_LOG),
+            ("Source Commit", git_desc, SRC_LOG),
             (
                 "Dest",
                 f"{Path(dst['root']).as_posix()} ({dst['stream']}, {dst['p4user']}@{dst['p4port']}, {dst['p4client']})",
                 DST_LOG,
             ),
+            ("Dest Latest", latest_cl_str, DST_LOG),
         ],
         prompt="Run harmonize with these settings?",
         default=True,
@@ -961,8 +981,6 @@ def run(config_file: str, dry_run=False, yes=False, log_file: str | None = None)
         dry_run=dry_run,
     )
 
-    harmonize_cls = P4HarmonizeGitUnreal if is_unreal else P4HarmonizeGit
-    p4h = harmonize_cls(config_file, dry_run=dry_run)
     p4h.run()
 
     if dry_run:
@@ -984,7 +1002,6 @@ def clean(config_file: str, dry_run=False, yes=False, log_file: str | None = Non
     p4h = P4HarmonizeGit(config_file, dry_run=dry_run)
     dst = p4h.config["destination"]
     confirm_operation(
-        "Clean configuration:",
         [
             ("Config", Path(config_file).resolve().as_posix()),
             ("P4 Server", f"{dst['p4user']}@{dst['p4port']}", DST_LOG),
@@ -1020,7 +1037,6 @@ def segment(config_file: str, pattern: str, dry_run=False, yes=False, log_file: 
     seg = p4h.config["segment"]
     effective_pattern = pattern if pattern is not None else seg.get("pattern", "<none>")
     confirm_operation(
-        "Segment configuration:",
         [
             ("Config", Path(config_file).resolve().as_posix()),
             ("P4 Server", f"{seg['p4user']}@{seg['p4port']}", DST_LOG),

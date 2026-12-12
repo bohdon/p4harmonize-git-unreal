@@ -32,10 +32,10 @@ is_unreal = true
 
 [destination]
 p4port = "perforce:1666"
-p4user = "bsayre"
-p4client = "bsayre_my-machine_UE5-harmonize"
+p4user = "myuser"
+p4client = "myuser_my-machine_UE5-harmonize"
 stream = "//UE5/Main"
-root = "D:/mystudio/p4/UE5-harmonize"
+root = "D:/p4/UE5-harmonize"
 ```
 
 - Clone or checkout the desired source branch in the git repo.
@@ -44,6 +44,17 @@ root = "D:/mystudio/p4/UE5-harmonize"
 
 ```bash
 $ p4harmonize-git-ue run
+```
+
+A confirmation shows the tag of the git src, and latest CL in the destination:
+
+```
+Config: D:/path/to/config.toml
+Source: D:/github/EpicGames/UnrealEngine (unreal=True)
+Source Commit: 5.9.0-release-0-g3eff67728f3a
+Dest: D:/p4/UE5-harmonize (//UE5/Main, myuser@perforce:1666, myuser_my-machine_UE5-harmonize)
+Dest Latest: CL 1379 p4harmonize-ue-git 5.8.4-release-0-gf45729c0b6f0 from github
+Run harmonize with these settings? [Y/n]:
 ```
 
 - All differences between the git repo and p4 stream will be staged to a changelist.
@@ -70,8 +81,8 @@ $ p4harmonize-git-ue clean
 ```toml
 [segment]
 p4port = "perforce:1666"
-p4user = "bsayre"
-p4client = "bsayre_my-machine_MyGame"
+p4user = "myuser"
+p4client = "myuser_my-machine_MyGame"
 pattern = "MY_STUDIO_PATCH"
 ```
 
