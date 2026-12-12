@@ -74,7 +74,7 @@ MAX_CPU_COUNT = os.cpu_count() or 8
 
 def compute_digest(path: str, file_type: str) -> str:
     """
-    Compute the MD5 digest of a file, knowing it's expected type (e.g. from perforce).
+    Compute the MD5 digest of a file, knowing its expected type (e.g. from perforce).
     If the file type has changed, the digests will just mismatch and so perforce will handle
     actually comparing the difference, which is nbd.
     """
@@ -84,23 +84,27 @@ def compute_digest(path: str, file_type: str) -> str:
     with open(path, "rb") as f:
         if "text" in file_type:
             for line in f:
-                line = line.replace(b"\r\n", b"\n")
-                h.update(line)
+                h.update(line.replace(b"\r\n", b"\n"))
 
-        elif "utf8" in file_type:
-            for line in f:
-                # read in utf-8-sig to strip BOMs
-                line = line.decode("utf-8-sig").encode("utf-8").replace(b"\r\n", b"\n")
-                h.update(line)
+        elif "utf8" in file_type or "unicode" in file_type:
+            for i, line in enumerate(f):
+                if i == 0:
+                    line = line.removeprefix(b"\xef\xbb\xbf")
+                h.update(line.replace(b"\r\n", b"\n"))
 
         elif "utf16" in file_type:
             # read in utf-16 to strip BOMs, p4 seems to always hash in utf-8...
-            data = f.read().decode("utf-16").encode("utf-8").replace(b"\r\n", b"\n")
+            raw = f.read()
+            try:
+                data = raw.decode("utf-16").encode("utf-8").replace(b"\r\n", b"\n")
+            except UnicodeDecodeError:
+                # file type/encoding likely changed; hash raw bytes so p4 handles the diff
+                data = raw
             h.update(data)
 
         else:
             # binary
-            # 64KB seems to be a good chuk size for both small and large files
+            # 64KB seems to be a good chunk size for both small and large files
             for chunk in iter(lambda: f.read(65536), b""):
                 h.update(chunk)
 
