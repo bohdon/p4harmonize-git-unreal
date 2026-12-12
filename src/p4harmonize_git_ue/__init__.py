@@ -429,7 +429,7 @@ class P4HarmonizeGit(object):
     def is_p4_case_sensitive(self) -> bool:
         self.ensure_p4_connection()
         if self.p4_info is not None:
-            return self.p4_info["clientCase"] != "insensitive"
+            return self.p4_info.get("caseHandling") != "insensitive"
         return False
 
     def list_git_files(self) -> list[GitFile]:
@@ -601,7 +601,7 @@ class P4HarmonizeGit(object):
                 # check out, move in metadata (-k since workspace was flushed without syncing),
                 # and copy the source file so both casing and any content changes are staged
                 for src, dst in diff.case_mismatch:
-                    self.p4util.run(["edit", "-c", change_id, dst.client_path])
+                    self.p4util.run(["edit", "-k", "-c", change_id, dst.client_path])
                     self.p4util.run(["move", "-k", "-c", change_id, dst.client_path, self.get_dst_path(src)])
                     self.copy_file_to_dst(src)
             else:
