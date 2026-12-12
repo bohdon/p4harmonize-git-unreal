@@ -322,11 +322,24 @@ class P4GitFileDiff(object):
 
         self.compare()
 
+    @staticmethod
+    def _build_path_map(files, label: str, log: logging.Logger) -> dict:
+        path_map = {}
+        for f in files:
+            key = f.relative_path.lower()
+            if key and key in path_map and path_map[key].relative_path != f.relative_path:
+                log.warning(
+                    f"Case-insensitive path collision in {label}: "
+                    f"'{path_map[key].relative_path}' vs '{f.relative_path}'"
+                )
+            path_map[key] = f
+        return path_map
+
     def compare(self):
         start = time.perf_counter()
         LOG.info(f"Comparing {len(self.src_files)} source files against {len(self.dst_files)} destination files...")
-        src_map = {src.relative_path.lower(): src for src in self.src_files}
-        dst_map = {dst.relative_path.lower(): dst for dst in self.dst_files}
+        src_map = self._build_path_map(self.src_files, "source", SRC_LOG)
+        dst_map = self._build_path_map(self.dst_files, "destination", DST_LOG)
         src_paths = set(src_map.keys())
         dst_paths = set(dst_map.keys())
 
@@ -463,7 +476,7 @@ class P4HarmonizeGit(object):
 
     def ensure_dst_p4_client_doesnt_exist(self):
         client_name = self.config["destination"]["p4client"]
-        existing_client = self.p4util.run(["clients", "-e", client_name])
+        existing_client = self.p4util.run(["clients", "-e", client_name], always_run=True)
         if existing_client:
             DST_LOG.error(f"Destination p4 client already exists: {client_name}, run clean first or delete it manually")
             sys.exit(1)
@@ -622,8 +635,8 @@ class P4HarmonizeGit(object):
 
         end = time.perf_counter()
         minutes, secs = divmod(end - start, 60)
-        LOG.info(f"Finished ({minutes}m {secs:.1f}s)")
-        LOG.info("Any changes are staged p4, review and submit when ready.")
+        LOG.info(f"Finished ({int(minutes)}m {secs:.1f}s)")
+        LOG.info("Any changes are staged in p4, review and submit when ready.")
 
     def get_dst_path(self, src: GitFile) -> str:
         return os.path.join(self.config["destination"]["root"], src.relative_path).replace("\\", "/")
