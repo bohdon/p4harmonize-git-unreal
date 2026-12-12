@@ -39,7 +39,8 @@ root = "D:/mystudio/p4/UE5-harmonize"
 ```
 
 - Clone or checkout the desired source branch in the git repo.
-- Run the `run` command, starting in the same directory as the config, or pass it via `-c my/config.toml`
+- Run the `run` command, starting in the same directory as the config, or pass it via `-c my/config.toml`.
+- Pass `-y` to skip confirmation prompts, or `-n` for a dry-run.
 
 ```bash
 $ p4harmonize-git-ue run

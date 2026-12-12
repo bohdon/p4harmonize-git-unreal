@@ -835,7 +835,30 @@ class P4HarmonizeGitUnreal(P4HarmonizeGit):
         return paths
 
 
-@click.group
+def confirm_operation(
+    title: str,
+    details: list[tuple[str, str] | tuple[str, str, logging.Logger]],
+    prompt: str = "Continue?",
+    default: bool = True,
+    yes: bool = False,
+    dry_run: bool = False,
+):
+    """
+    Print a summary of important config values and ask for confirmation
+    unless skipped via --yes or --dry-run.
+    """
+    LOG.info(title)
+    for item in details:
+        label, value = item[0], item[1]
+        log = item[2] if len(item) > 2 else LOG
+        log.info(f"  {label}: {value}")
+    if not yes and not dry_run:
+        if not click.confirm(prompt, default=default):
+            LOG.info("Aborted.")
+            sys.exit(0)
+
+
+@click.group(context_settings={"help_option_names": ["-h", "--help"]})
 def cli():
     """
     A tool for mirroring a git branch's latest commit to perforce.
@@ -850,7 +873,7 @@ def _config(config_file: str):
     """
     Show the contents of the config file and exit.
     """
-    LOG.info(f"Config file: {Path(config_file).resolve()}\n")
+    LOG.info(f"Config file: {Path(config_file).resolve().as_posix()}\n")
     with open(config_file, "r") as fp:
         LOG.info(fp.read())
 
@@ -858,7 +881,8 @@ def _config(config_file: str):
 @cli.command()
 @click.option("-c", "config_file", default="config.toml")
 @click.option("-n", "dry_run", is_flag=True)
-def run(config_file: str, dry_run=False):
+@click.option("-y", "--yes", is_flag=True, help="Skip confirmation prompt.")
+def run(config_file: str, dry_run=False, yes=False):
     """
     Run the harmonize tool to stage all differences in files between
     the git HEAD commit (source) and a perforce stream (destination).
@@ -866,6 +890,24 @@ def run(config_file: str, dry_run=False):
     # peek at the config to see if this is for UnrealEngine
     config = load_toml_config(config_file)
     is_unreal = config["source"].get("is_unreal", False)
+
+    dst = config["destination"]
+    confirm_operation(
+        "Harmonize configuration:",
+        [
+            ("Config", Path(config_file).resolve().as_posix()),
+            ("Source", f"{Path(config['source']['root']).as_posix()} (unreal={is_unreal})", SRC_LOG),
+            (
+                "Dest",
+                f"{Path(dst['root']).as_posix()} ({dst['stream']}, {dst['p4user']}@{dst['p4port']}, {dst['p4client']})",
+                DST_LOG,
+            ),
+        ],
+        prompt="Run harmonize with these settings?",
+        default=True,
+        yes=yes,
+        dry_run=dry_run,
+    )
 
     harmonize_cls = P4HarmonizeGitUnreal if is_unreal else P4HarmonizeGit
     p4h = harmonize_cls(config_file, dry_run=dry_run)
@@ -878,11 +920,27 @@ def run(config_file: str, dry_run=False):
 @cli.command()
 @click.option("-c", "config_file", default="config.toml")
 @click.option("-n", "dry_run", is_flag=True)
-def clean(config_file: str, dry_run=False):
+@click.option("-y", "--yes", is_flag=True, help="skip confirmation prompts")
+def clean(config_file: str, dry_run=False, yes=False):
     """
     Cleanup destination workspaces and files that were auto generated during the last run.
     """
     p4h = P4HarmonizeGit(config_file, dry_run=dry_run)
+    dst = p4h.config["destination"]
+    confirm_operation(
+        "Clean configuration:",
+        [
+            ("Config", Path(config_file).resolve().as_posix()),
+            ("P4 Server", f"{dst['p4user']}@{dst['p4port']}", DST_LOG),
+            ("P4 Client (to delete)", dst["p4client"], DST_LOG),
+            ("Dest Root (to delete)", Path(dst["root"]).as_posix(), DST_LOG),
+        ],
+        prompt="Delete this P4 client and destination directory?",
+        default=False,
+        yes=yes,
+        dry_run=dry_run,
+    )
+
     p4h.clean()
 
     if dry_run:
@@ -892,12 +950,29 @@ def clean(config_file: str, dry_run=False):
 @cli.command()
 @click.option("-c", "config_file", default="config.toml")
 @click.option("-n", "dry_run", is_flag=True)
+@click.option("-y", "--yes", is_flag=True, help="Skip confirmation prompt.")
 @click.argument("pattern", required=False)
-def segment(config_file: str, pattern: str, dry_run=False):
+def segment(config_file: str, pattern: str, dry_run=False, yes=False):
     """
     Move files to a new changelist by searching for a regex pattern.
     """
     p4h = P4SegmentUtil(config_file, dry_run=dry_run)
+    seg = p4h.config["segment"]
+    effective_pattern = pattern if pattern is not None else seg.get("pattern", "<none>")
+    confirm_operation(
+        "Segment configuration:",
+        [
+            ("Config", Path(config_file).resolve().as_posix()),
+            ("P4 Server", f"{seg['p4user']}@{seg['p4port']}", DST_LOG),
+            ("P4 Client", seg["p4client"], DST_LOG),
+            ("Pattern", repr(effective_pattern)),
+        ],
+        prompt="Segment opened files with these settings?",
+        default=True,
+        yes=yes,
+        dry_run=dry_run,
+    )
+
     p4h.segment(pattern)
 
 
