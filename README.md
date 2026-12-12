@@ -4,11 +4,21 @@
 - Purpose built for syncing [UnrealEngine](https://github.com/EpicGames/UnrealEngine/) releases to a local p4 server.
 - Based on [p4harmonize](https://github.com/danbrakeley/p4harmonize) which is a tool for mirroring p4-to-p4.
 
-## Usage
+## Setup
 
+Install globally with [uv](https://docs.astral.sh/uv/) (requires Python 3.12+):
+
+```shell
+uv tool install -e .
 ```
-$ pip install -r requirements.txt
+
+Or install with `pip`:
+
+```shell
+pip install -e .
 ```
+
+## Usage
 
 - Create a `config.toml` mapping the source git repo and destination p4 server.
 - Set `is_unreal` to True to enable some Unreal-specific behavior:
@@ -32,7 +42,7 @@ root = "D:/mystudio/p4/UE5-harmonize"
 - Run the `run` command, starting in the same directory as the config, or pass it via `-c my/config.toml`
 
 ```bash
-$ python p4harmonize-git-ue.py run
+$ p4harmonize-git-ue run
 ```
 
 - All differences between the git repo and p4 stream will be staged to a changelist.
@@ -44,7 +54,7 @@ $ python p4harmonize-git-ue.py run
 - Use the `clean` command to delete the workspace and root directory (make sure it's set correctly!).
 
 ```bash
-$ python p4harmonize-git-ue.py clean
+$ p4harmonize-git-ue clean
 ```
 
 ## How it works
