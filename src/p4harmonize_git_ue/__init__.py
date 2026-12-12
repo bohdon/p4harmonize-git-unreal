@@ -11,6 +11,7 @@ import logging
 import os.path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -439,7 +440,7 @@ class P4HarmonizeGit(object):
         self.p4util.create_client(dest_config["p4client"], dest_config["root"], dest_config["stream"])
 
     def delete_p4_client(self, p4client: str):
-        clients = self.p4util.run(["clients", "-e", p4client])
+        clients = self.p4util.run(["clients", "-e", p4client], always_run=True)
         if not clients:
             DST_LOG.info(f"Client not found: {p4client}")
             return
@@ -609,7 +610,14 @@ class P4HarmonizeGit(object):
         if os.path.isdir(dest_root):
             DST_LOG.info(f"Deleting destination root: {dest_root}")
             if not self.dry_run:
-                shutil.rmtree(dest_root)
+                def on_rm_error(func, path, exc):
+                    if isinstance(exc, PermissionError):
+                        os.chmod(path, stat.S_IWRITE)
+                        func(path)
+                    else:
+                        raise exc
+
+                shutil.rmtree(dest_root, onexc=on_rm_error)
         else:
             DST_LOG.info(f"Destination root not found: {dest_root}")
 
