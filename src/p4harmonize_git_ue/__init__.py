@@ -369,7 +369,7 @@ class P4GitFileDiff(object):
         return False, False, src, dst
 
     def has_difference(self) -> bool:
-        return bool(self.changed or self.src_only or self.dst_only)
+        return bool(self.changed or self.src_only or self.dst_only or self.case_mismatch)
 
     def log_diff(self):
         SRC_LOG.info(f"Source only: {len(self.src_only)}")
@@ -582,10 +582,12 @@ class P4HarmonizeGit(object):
 
         if diff.case_mismatch:
             if self.is_p4_case_sensitive():
-                # check out and move case mismatches (individually)
+                # check out, move in metadata (-k since workspace was flushed without syncing),
+                # and copy the source file so both casing and any content changes are staged
                 for src, dst in diff.case_mismatch:
                     self.p4util.run(["edit", "-c", change_id, dst.client_path])
-                    self.p4util.run(["move", "-c", change_id, dst.client_path, self.get_dst_path(src)])
+                    self.p4util.run(["move", "-k", "-c", change_id, dst.client_path, self.get_dst_path(src)])
+                    self.copy_file_to_dst(src)
             else:
                 # mark case mismatches for delete, and require a re-run of this tool
                 DST_LOG.warning(
