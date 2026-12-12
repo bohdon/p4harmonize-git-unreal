@@ -26,48 +26,68 @@ import click
 import git
 from P4 import P4, P4Exception
 
-LOG = logging.getLogger("main")
-logging.basicConfig(level=logging.DEBUG, format="%(message)s")
-
-RESET = "\033[0m"
-RED = "\033[31m"
-GREEN = "\033[32m"
-YELLOW = "\033[33m"
-BLUE = "\033[34m"
-
-
 class ColorFormatter(logging.Formatter):
-    def __init__(self, color, *args, **kwargs):
+    def __init__(self, fg: str | None = None, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.colors = {
-            logging.NOTSET: RESET,
-            logging.DEBUG: RESET,
-            logging.INFO: color,
-            logging.WARNING: YELLOW,
-            logging.ERROR: RED,
-            logging.CRITICAL: RED,
+        self.colors: dict[int, str | None] = {
+            logging.NOTSET: None,
+            logging.DEBUG: "bright_black",
+            logging.INFO: fg,
+            logging.WARNING: "yellow",
+            logging.ERROR: "red",
+            logging.CRITICAL: "red",
         }
-        self.color = color
 
     def format(self, record):
         message = super().format(record)
-        return f"{self.colors[record.levelno]}{message}{RESET}"
+        fg = self.colors.get(record.levelno)
+        return click.style(message, fg=fg) if fg else message
 
 
-def get_colored_log_handler(color) -> logging.Handler:
-    handler = logging.StreamHandler()
-    formatter = ColorFormatter(color, fmt="%(message)s")
-    handler.setFormatter(formatter)
+class ClickLogHandler(logging.Handler):
+    def emit(self, record):
+        click.echo(self.format(record), err=True)
+
+
+def get_colored_log_handler(fg: str | None = None) -> logging.Handler:
+    handler = ClickLogHandler()
+    handler.setFormatter(ColorFormatter(fg, fmt="%(message)s"))
     return handler
 
 
-# add colored loggers for source/destination
+logging.basicConfig(level=logging.DEBUG, format="%(message)s")
+
+# colored loggers for general, source, destination, and success messages
+LOG = logging.getLogger("main")
+LOG.addHandler(get_colored_log_handler())
+LOG.propagate = False
 SRC_LOG = logging.getLogger("src")
-SRC_LOG.addHandler(get_colored_log_handler(BLUE))
+SRC_LOG.addHandler(get_colored_log_handler("blue"))
 SRC_LOG.propagate = False
 DST_LOG = logging.getLogger("dst")
-DST_LOG.addHandler(get_colored_log_handler(GREEN))
+DST_LOG.addHandler(get_colored_log_handler("magenta"))
 DST_LOG.propagate = False
+SUCCESS_LOG = logging.getLogger("success")
+SUCCESS_LOG.addHandler(get_colored_log_handler("green"))
+SUCCESS_LOG.propagate = False
+
+ALL_LOGGERS = (LOG, SRC_LOG, DST_LOG, SUCCESS_LOG)
+
+
+def add_log_file(log_file: str) -> logging.FileHandler:
+    """
+    Attach a plain-text FileHandler to all application loggers.
+    """
+    log_path = Path(log_file)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    handler = logging.FileHandler(log_path, mode="w", encoding="utf-8")
+    handler.setFormatter(
+        logging.Formatter("%(asctime)s [%(name)s] %(levelname)s: %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
+    )
+    for logger in ALL_LOGGERS:
+        logger.addHandler(handler)
+    LOG.debug(f"Logging to file: {log_path.resolve().as_posix()}")
+    return handler
 
 MAX_CPU_COUNT = os.cpu_count() or 8
 
@@ -162,7 +182,7 @@ class P4Util(object):
         """
         Log and run a p4 command.
         """
-        self.log.info(f"p4 {' '.join(args)}{self.get_dry_run_msg(always_run)}")
+        self.log.debug(f"p4 {' '.join(args)}{self.get_dry_run_msg(always_run)}")
         if not self.dry_run or always_run:
             try:
                 result = self.p4.run(*args)
@@ -176,7 +196,7 @@ class P4Util(object):
 
     def cmd(self, args, always_run=False):
         args = ["p4", "-p", self.p4.port, "-c", self.p4.client, "-u", self.p4.user] + args
-        self.log.info(f"{subprocess.list2cmdline(args)}{self.get_dry_run_msg(always_run)}")
+        self.log.debug(f"{subprocess.list2cmdline(args)}{self.get_dry_run_msg(always_run)}")
         if not self.dry_run or always_run:
             result = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             if result.returncode != 0:
@@ -202,7 +222,7 @@ class P4Util(object):
                 tmp.close()
                 return self.cmd(["-x", tmp_path, *args])
         else:
-            self.log.info(f"p4 -x ... {subprocess.list2cmdline(args)}{self.get_dry_run_msg()}")
+            self.log.debug(f"p4 -x ... {subprocess.list2cmdline(args)}{self.get_dry_run_msg()}")
             return None
 
     def create_client(self, name: str, root: str, stream: str):
@@ -215,7 +235,7 @@ class P4Util(object):
         client._root = root
         client._stream = stream
         client["SubmitOptions"] = "leaveunchanged"
-        self.log.info(f"p4 client -i ... {self.get_dry_run_msg()}")
+        self.log.debug(f"p4 client -i ... {self.get_dry_run_msg()}")
         if not self.dry_run:
             try:
                 self.p4.save_client(client)
@@ -337,7 +357,7 @@ class P4GitFileDiff(object):
 
     def compare(self):
         start = time.perf_counter()
-        LOG.info(f"Comparing {len(self.src_files)} source files against {len(self.dst_files)} destination files...")
+        LOG.debug(f"Comparing {len(self.src_files)} source files against {len(self.dst_files)} destination files...")
         src_map = self._build_path_map(self.src_files, "source", SRC_LOG)
         dst_map = self._build_path_map(self.dst_files, "destination", DST_LOG)
         src_paths = set(src_map.keys())
@@ -349,7 +369,7 @@ class P4GitFileDiff(object):
 
         # compare matching files
         same_paths = [(src_map[p], dst_map[p]) for p in src_paths & dst_paths]
-        LOG.info(f"Comparing {len(same_paths)} files with matching paths...")
+        LOG.debug(f"Comparing {len(same_paths)} files with matching paths...")
 
         with ThreadPoolExecutor(max_workers=MAX_CPU_COUNT) as executor:
             for i, result in enumerate(executor.map(self.compare_matching, same_paths)):
@@ -359,10 +379,10 @@ class P4GitFileDiff(object):
                 elif content_differs:
                     self.changed.append((src, dst))
                 if i > 0 and i % 50000 == 0:
-                    LOG.info(f"Comparing [{i}/{len(same_paths)}]")
+                    LOG.debug(f"Comparing [{i}/{len(same_paths)}]")
 
         end = time.perf_counter()
-        LOG.info(f"Finished comparison ({end - start:.1f}s)")
+        LOG.debug(f"Finished comparison ({end - start:.1f}s)")
 
     @staticmethod
     def compare_matching(src_and_dst: tuple[GitFile, P4File]) -> tuple[bool, bool, GitFile, P4File]:
@@ -569,7 +589,7 @@ class P4HarmonizeGit(object):
         diff.log_diff()
 
         if not diff.has_difference():
-            LOG.info("All files in source and destination already match")
+            SUCCESS_LOG.info("All files in source and destination already match")
             self.post_run(diff)
             return
 
@@ -635,8 +655,8 @@ class P4HarmonizeGit(object):
 
         end = time.perf_counter()
         minutes, secs = divmod(end - start, 60)
-        LOG.info(f"Finished ({int(minutes)}m {secs:.1f}s)")
-        LOG.info("Any changes are staged in p4, review and submit when ready.")
+        SUCCESS_LOG.info(f"Finished ({int(minutes)}m {secs:.1f}s)")
+        SUCCESS_LOG.info("Any changes are staged in p4, review and submit when ready.")
 
     def get_dst_path(self, src: GitFile) -> str:
         return os.path.join(self.config["destination"]["root"], src.relative_path).replace("\\", "/")
@@ -770,7 +790,9 @@ class P4SegmentUtil(object):
         change_id = self.p4util.create_changelist(f"P4 Harmonize Segment re:{pattern}")
         self.p4util.cmd_batch(["reopen", "-c", change_id], matches, "p4harmonize_git_reopen_")
 
-        DST_LOG.info(f"Found {len(matches)} opened files matching pattern {pattern}; moved to changelist {change_id}")
+        SUCCESS_LOG.info(
+            f"Found {len(matches)} opened files matching pattern {pattern}; moved to changelist {change_id}"
+        )
 
 
 class P4HarmonizeGitUnreal(P4HarmonizeGit):
@@ -908,11 +930,15 @@ def _config(config_file: str):
 @click.option("-c", "config_file", default="config.toml")
 @click.option("-n", "dry_run", is_flag=True)
 @click.option("-y", "--yes", is_flag=True, help="Skip confirmation prompt.")
-def run(config_file: str, dry_run=False, yes=False):
+@click.option("-l", "--log", "log_file", default=None, help="Write log output to a file.")
+def run(config_file: str, dry_run=False, yes=False, log_file: str | None = None):
     """
     Run the harmonize tool to stage all differences in files between
     the git HEAD commit (source) and a perforce stream (destination).
     """
+    if log_file:
+        add_log_file(log_file)
+
     # peek at the config to see if this is for UnrealEngine
     config = load_toml_config(config_file)
     is_unreal = config["source"].get("is_unreal", False)
@@ -947,10 +973,14 @@ def run(config_file: str, dry_run=False, yes=False):
 @click.option("-c", "config_file", default="config.toml")
 @click.option("-n", "dry_run", is_flag=True)
 @click.option("-y", "--yes", is_flag=True, help="skip confirmation prompts")
-def clean(config_file: str, dry_run=False, yes=False):
+@click.option("-l", "--log", "log_file", default=None, help="Write log output to a file.")
+def clean(config_file: str, dry_run=False, yes=False, log_file: str | None = None):
     """
     Cleanup destination workspaces and files that were auto generated during the last run.
     """
+    if log_file:
+        add_log_file(log_file)
+
     p4h = P4HarmonizeGit(config_file, dry_run=dry_run)
     dst = p4h.config["destination"]
     confirm_operation(
@@ -977,11 +1007,15 @@ def clean(config_file: str, dry_run=False, yes=False):
 @click.option("-c", "config_file", default="config.toml")
 @click.option("-n", "dry_run", is_flag=True)
 @click.option("-y", "--yes", is_flag=True, help="Skip confirmation prompt.")
+@click.option("-l", "--log", "log_file", default=None, help="Write log output to a file.")
 @click.argument("pattern", required=False)
-def segment(config_file: str, pattern: str, dry_run=False, yes=False):
+def segment(config_file: str, pattern: str, dry_run=False, yes=False, log_file: str | None = None):
     """
     Move files to a new changelist by searching for a regex pattern.
     """
+    if log_file:
+        add_log_file(log_file)
+
     p4h = P4SegmentUtil(config_file, dry_run=dry_run)
     seg = p4h.config["segment"]
     effective_pattern = pattern if pattern is not None else seg.get("pattern", "<none>")
