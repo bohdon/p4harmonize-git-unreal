@@ -36,11 +36,14 @@ p4user = "myuser"
 p4client = "myuser_my-machine_UE5-harmonize"
 stream = "//UE5/Main"
 root = "D:/p4/UE5-harmonize"
+# optional customize pending CL description (supports {git_desc} and {stream})
+cl_description = "P4 Harmonize {git_desc}"
 ```
 
 - Clone or checkout the desired source branch in the git repo.
 - Run the `run` command, starting in the same directory as the config, or pass it via `-c my/config.toml`.
 - Pass `-y` to skip confirmation prompts, or `-n` for a dry-run.
+- Use `-l myp4harmonize.log` for file logging.
 
 ```bash
 $ p4harmonize-git-ue run
@@ -84,6 +87,8 @@ p4port = "perforce:1666"
 p4user = "myuser"
 p4client = "myuser_my-machine_MyGame"
 pattern = "MY_STUDIO_PATCH"
+# optional: customize pending CL description (supports {pattern})
+cl_description = "P4 Harmonize Segment re:{pattern}"
 ```
 
 ```bash

@@ -427,6 +427,8 @@ class P4HarmonizeGit(object):
     # the default set of destination files to ignore (to not delete them), as fnmatch patterns against relative paths
     default_dst_ignore = []
 
+    default_cl_description = "P4 Harmonize {git_desc}"
+
     def __init__(self, config_file: str, dry_run=False):
         self.config = load_toml_config(config_file)
         self.src_ignore = self.config["source"].get("ignore", self.default_src_ignore)
@@ -468,6 +470,14 @@ class P4HarmonizeGit(object):
         p4_stream = self.config["destination"]["stream"]
         changes = self.p4util.run(["changes", "-m", "1", "-s", "submitted", "-l", f"{p4_stream}/..."], always_run=True)
         return changes[0] if changes else None
+
+    def get_cl_description(self, git_desc: str) -> str:
+        template = self.config["destination"].get("cl_description", self.default_cl_description)
+        try:
+            return template.format(git_desc=git_desc, stream=self.config["destination"]["stream"])
+        except (KeyError, ValueError) as e:
+            DST_LOG.error(f"Invalid destination cl_description template {template!r}: {e}")
+            sys.exit(1)
 
     def list_p4_files(self, depot_path: str) -> list[P4File]:
         args = [
@@ -580,6 +590,7 @@ class P4HarmonizeGit(object):
         self.run_validate()
 
         git_desc = self.git_describe()
+        cl_desc = self.get_cl_description(git_desc)
         LOG.info(f"Harmonizing {self.config['source']['root']} ({git_desc}) -> {self.config['destination']['stream']}")
 
         self.pre_run()
@@ -619,7 +630,7 @@ class P4HarmonizeGit(object):
             return
 
         # Create a changelist now
-        change_id = self.p4util.create_changelist(f"P4 Harmonize {git_desc}")
+        change_id = self.p4util.create_changelist(cl_desc)
 
         if diff.case_mismatch:
             if self.is_p4_case_sensitive():
@@ -700,10 +711,20 @@ class P4SegmentUtil(object):
     Util for moving files to separate changelists based on text file regex search.
     """
 
+    default_cl_description = "P4 Harmonize Segment re:{pattern}"
+
     def __init__(self, config_file: str, dry_run=False):
         self.config = load_toml_config(config_file)
         self._p4util = None
         self.dry_run = dry_run
+
+    def get_cl_description(self, pattern: str) -> str:
+        template = self.config["segment"].get("cl_description", self.default_cl_description)
+        try:
+            return template.format(pattern=pattern)
+        except (KeyError, ValueError) as e:
+            DST_LOG.error(f"Invalid segment cl_description template {template!r}: {e}")
+            sys.exit(1)
 
     @property
     def p4util(self) -> P4Util:
@@ -792,7 +813,7 @@ class P4SegmentUtil(object):
             return
 
         # create a changelist for the pattern and move matched files
-        change_id = self.p4util.create_changelist(f"P4 Harmonize Segment re:{pattern}")
+        change_id = self.p4util.create_changelist(self.get_cl_description(pattern))
         self.p4util.cmd_batch(["reopen", "-c", change_id], matches, "p4harmonize_git_reopen_")
 
         SUCCESS_LOG.info(
