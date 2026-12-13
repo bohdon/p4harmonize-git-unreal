@@ -466,6 +466,23 @@ class P4HarmonizeGit(object):
         g = git.cmd.Git(git_dir)
         return g.describe(["--tags", "--long", "--always"])
 
+    def get_dirty_git_files(self) -> list[str]:
+        git_dir = self.config["source"]["root"]
+        g = git.cmd.Git(git_dir)
+        output = g.status(["--porcelain", "--untracked-files=no"])
+        return [line for line in output.splitlines() if line.strip()]
+
+    def ensure_git_repo_clean(self):
+        dirty_files = self.get_dirty_git_files()
+        if dirty_files:
+            SRC_LOG.error(f"Source git repo has {len(dirty_files)} modified/staged tracked file(s):")
+            for line in dirty_files[:10]:
+                SRC_LOG.error(f"  {line}")
+            if len(dirty_files) > 10:
+                SRC_LOG.error(f"  ... and {len(dirty_files) - 10} more")
+            SRC_LOG.error("Run git checkout or commit these changes before running harmonize")
+            sys.exit(1)
+
     def get_latest_dst_change(self) -> dict | None:
         p4_stream = self.config["destination"]["stream"]
         changes = self.p4util.run(["changes", "-m", "1", "-s", "submitted", "-l", f"{p4_stream}/..."], always_run=True)
@@ -578,6 +595,8 @@ class P4HarmonizeGit(object):
         if os.path.isdir(dest_root) and os.listdir(dest_root):
             DST_LOG.error(f"Destination root must be empty: {dest_root}")
             sys.exit(1)
+
+        self.ensure_git_repo_clean()
 
     def pre_run(self):
         pass

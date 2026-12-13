@@ -119,5 +119,4 @@ uv run -m unittest
 
 ## TODO
 
-- Run `git checkout` to ensure the source repo has no local modifications.
 - Add some p4 type hinting based on Epic's p4 type rules, or verify the p4 servers typemap, etc.

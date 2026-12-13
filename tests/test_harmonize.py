@@ -259,9 +259,19 @@ class TestHarmonize(unittest.TestCase):
         )
 
         # 1. Initial harmonize -> all files added
+        # Untracked files are allowed, but modified tracked files must fail validation
+        (repo / "untracked_dep.bin").write_bytes(b"untracked")
         p4h = P4HarmonizeGit(str(cfg))
         self.assertIsNone(p4h.get_latest_dst_change())
+
+        (repo / "readme.txt").write_bytes(b"local uncommitted edit\n")
+        with self.assertRaises(SystemExit) as cm:
+            p4h.ensure_git_repo_clean()
+        self.assertEqual(cm.exception.code, 1)
+        _run_git(repo, "checkout", "--", "readme.txt")
+
         p4h.run()
+        (repo / "untracked_dep.bin").unlink()
 
         opened = server.list_opened(client)
         actions = {o["depotFile"]: o["action"] for o in opened}
