@@ -506,7 +506,10 @@ class P4GitFileDiff(object):
     def log_diff(self):
         SRC_LOG.info(f"Source only: {len(self.src_only)}")
         DST_LOG.info(f"Destination only: {len(self.dst_only)}")
-        LOG.warning(f"Case-only change: {len(self.case_mismatch)}")
+        LOG.log(
+            logging.WARNING if len(self.case_mismatch) > 0 else logging.INFO,
+            f"Case-only change: {len(self.case_mismatch)}",
+        )
         if self.compare_contents:
             LOG.info(f"Content Changed: {len(self.changed)}")
         else:
