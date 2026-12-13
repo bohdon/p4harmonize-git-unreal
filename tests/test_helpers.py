@@ -86,6 +86,29 @@ class TestComputeDigest(unittest.TestCase):
         p.write_bytes(raw)
         self.assertEqual(compute_digest(str(p), "binary"), _md5_upper(raw))
 
+    def test_text_chunk_boundary_crlf_and_bom(self):
+        from p4harmonize_git_ue import DIGEST_CHUNK_SIZE
+
+        # \r\n split across chunk boundary, \r\r\n across boundary, standalone \r across boundary
+        payload = (
+            b"a" * (DIGEST_CHUNK_SIZE - 1)
+            + b"\r\n"
+            + b"b" * (DIGEST_CHUNK_SIZE - 3)
+            + b"\r\r\n"
+            + b"c" * (DIGEST_CHUNK_SIZE - 2)
+            + b"\rx\r\n"
+        )
+        p = self.root / "large.txt"
+        p.write_bytes(payload)
+        self.assertEqual(compute_digest(str(p), "text"), _md5_upper(payload.replace(b"\r\n", b"\n")))
+
+        # UTF-8 BOM on a file slightly larger than one chunk (must not stop early after stripping BOM)
+        utf8_payload = b"\xef\xbb\xbf" + b"x" * DIGEST_CHUNK_SIZE + b"\r\ntail\r\n"
+        p_utf8 = self.root / "large.utf8"
+        p_utf8.write_bytes(utf8_payload)
+        expected = _md5_upper(utf8_payload.removeprefix(b"\xef\xbb\xbf").replace(b"\r\n", b"\n"))
+        self.assertEqual(compute_digest(str(p_utf8), "utf8"), expected)
+
 
 class TestP4GitFileDiff(unittest.TestCase):
     def setUp(self):
@@ -151,6 +174,38 @@ class TestP4GitFileDiff(unittest.TestCase):
         with self.assertLogs("src", level="WARNING") as cm:
             P4GitFileDiff._build_path_map([f1, f2], "source", logging.getLogger("src"))
         self.assertTrue(any("Case-insensitive path collision" in msg for msg in cm.output))
+
+    def test_dry_run_path_only_diff_without_client_file(self):
+        src_same = self._write_src("icons/Icon@2x.png", b"new bytes")
+        src_added = self._write_src("added.txt", b"new")
+        src_cased = self._write_src("Dir/File.txt", b"abc")
+
+        def make_dry_p4(depot_rel: str) -> P4File:
+            return P4File(
+                {
+                    "depotFile": f"//UE5/Main/{depot_rel}",
+                    "headAction": "add",
+                    "headType": "binary",
+                    "headChange": "1",
+                    "fileSize": "1",
+                    "digest": "00",
+                },
+                str(self.dst_root),
+                stream="//UE5/Main",
+            )
+
+        dst_files = [
+            make_dry_p4("icons/Icon%402x.png"),
+            make_dry_p4("deleted.txt"),
+            make_dry_p4("dir/file.txt"),
+        ]
+
+        diff = P4GitFileDiff([src_same, src_added, src_cased], dst_files, compare_contents=False)
+        self.assertEqual([f.relative_path for f in diff.src_only], ["added.txt"])
+        self.assertEqual([f.relative_path for f in diff.dst_only], ["deleted.txt"])
+        self.assertEqual([s.relative_path for s, _ in diff.case_mismatch], ["Dir/File.txt"])
+        self.assertEqual(diff.changed, [])
+        self.assertIsNone(src_same.digest)
 
 
 class TestIgnorePatterns(unittest.TestCase):

@@ -17,7 +17,7 @@ import sys
 import tempfile
 import time
 import tomllib
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Iterable
 from xml.etree import ElementTree
@@ -25,6 +25,7 @@ from xml.etree import ElementTree
 import click
 import git
 from P4 import P4, P4Exception
+
 
 class ColorFormatter(logging.Formatter):
     def __init__(self, fg: str | None = None, *args, **kwargs):
@@ -89,7 +90,15 @@ def add_log_file(log_file: str) -> logging.FileHandler:
     LOG.debug(f"Logging to file: {log_path.resolve().as_posix()}")
     return handler
 
+
 MAX_CPU_COUNT = os.cpu_count() or 8
+
+
+def _compile_ignore_patterns(patterns: list[str]) -> re.Pattern | None:
+    if not patterns:
+        return None
+    flags = re.IGNORECASE if os.name == "nt" else 0
+    return re.compile("|".join(fnmatch.translate(p) for p in patterns), flags)
 
 
 def escape_p4_path(path: str) -> str:
@@ -106,6 +115,37 @@ def unescape_p4_path(path: str) -> str:
     return path.replace("%40", "@").replace("%23", "#").replace("%2A", "*").replace("%25", "%")
 
 
+DIGEST_CHUNK_SIZE = 262144  # 256 KB
+
+
+def _hash_text_stream(f, h, strip_bom: bool = False, chunk_size: int = DIGEST_CHUNK_SIZE):
+    """
+    Hash a binary file stream with CRLF -> LF normalization (and optional UTF-8 BOM stripping)
+    using chunked reads so hashlib releases the GIL and avoids per-line Python overhead.
+    """
+    chunk = f.read(chunk_size)
+    if not chunk:
+        return
+
+    is_eof = len(chunk) < chunk_size
+    if strip_bom:
+        chunk = chunk.removeprefix(b"\xef\xbb\xbf")
+    if is_eof:
+        h.update(chunk.replace(b"\r\n", b"\n"))
+        return
+
+    while True:
+        next_chunk = f.read(chunk_size)
+        if not next_chunk:
+            h.update(chunk.replace(b"\r\n", b"\n"))
+            return
+        if chunk.endswith(b"\r") and next_chunk.startswith(b"\n"):
+            h.update(chunk[:-1].replace(b"\r\n", b"\n"))
+        else:
+            h.update(chunk.replace(b"\r\n", b"\n"))
+        chunk = next_chunk
+
+
 def compute_digest(path: str, file_type: str) -> str:
     """
     Compute the MD5 digest of a file, knowing its expected type (e.g. from perforce).
@@ -114,20 +154,18 @@ def compute_digest(path: str, file_type: str) -> str:
     """
     # perforce stores/hashes all text files with LF line endings, convert any CRLF -> LF
     # also remove BOM from utf files if present, since p4 seems to also ignore them when hashing
-    h = hashlib.md5()
     with open(path, "rb") as f:
         if "text" in file_type:
-            for line in f:
-                h.update(line.replace(b"\r\n", b"\n"))
+            h = hashlib.md5()
+            _hash_text_stream(f, h, strip_bom=False)
 
         elif "utf8" in file_type or "unicode" in file_type:
-            for i, line in enumerate(f):
-                if i == 0:
-                    line = line.removeprefix(b"\xef\xbb\xbf")
-                h.update(line.replace(b"\r\n", b"\n"))
+            h = hashlib.md5()
+            _hash_text_stream(f, h, strip_bom=True)
 
         elif "utf16" in file_type:
             # read in utf-16 to strip BOMs, p4 seems to always hash in utf-8...
+            h = hashlib.md5()
             raw = f.read()
             try:
                 data = raw.decode("utf-16").encode("utf-8").replace(b"\r\n", b"\n")
@@ -138,9 +176,7 @@ def compute_digest(path: str, file_type: str) -> str:
 
         else:
             # binary
-            # 64KB seems to be a good chunk size for both small and large files
-            for chunk in iter(lambda: f.read(65536), b""):
-                h.update(chunk)
+            h = hashlib.file_digest(f, "md5")
 
     # p4 digests are all uppercase
     return h.hexdigest().upper()
@@ -305,7 +341,7 @@ class GitFile(object):
 
 
 class P4File(object):
-    def __init__(self, fstat: dict, client_root: str):
+    def __init__(self, fstat: dict, client_root: str, stream: str | None = None):
         try:
             self.depot_path: str = fstat["depotFile"]
             self.head_action: str = fstat["headAction"]
@@ -316,15 +352,24 @@ class P4File(object):
         except Exception as e:
             raise ValueError(f"Invalid fstat ({e}): {fstat}")
 
-        # accept missing clientFile for dry-run
+        # accept missing clientFile for dry-run, falling back to depotFile relative to stream
         client_path = fstat.get("clientFile")
         if client_path is not None:
             self.client_path: str = client_path
             # important that this is normalized, since it's used for comparison
-            self.relative_path = os.path.relpath(self.client_path, client_root).replace("\\", "/")
+            norm_path = client_path.replace("\\", "/")
+            norm_root = client_root.replace("\\", "/").rstrip("/") + "/"
+            if norm_path.startswith(norm_root) or (os.name == "nt" and norm_path.lower().startswith(norm_root.lower())):
+                self.relative_path = norm_path[len(norm_root) :]
+            else:
+                self.relative_path = os.path.relpath(self.client_path, client_root).replace("\\", "/")
         else:
             self.client_path = ""
-            self.relative_path = ""
+            stream_prefix = stream.rstrip("/") + "/" if stream else ""
+            if stream_prefix and self.depot_path.startswith(stream_prefix):
+                self.relative_path = unescape_p4_path(self.depot_path[len(stream_prefix) :])
+            else:
+                self.relative_path = ""
 
     def __repr__(self):
         return f"<P4File '{self.relative_path}'>"
@@ -345,9 +390,10 @@ class P4GitFileDiff(object):
     The results are in the lists `src_only`, `dst_only`, `case_mismatch` and `changed`.
     """
 
-    def __init__(self, src_files: list[GitFile], dst_files: list[P4File]):
+    def __init__(self, src_files: list[GitFile], dst_files: list[P4File], compare_contents: bool = True):
         self.src_files = src_files
         self.dst_files = dst_files
+        self.compare_contents = compare_contents
 
         self.src_only: list[GitFile] = []
         self.dst_only: list[P4File] = []
@@ -381,43 +427,78 @@ class P4GitFileDiff(object):
         self.src_only = [src_map[p] for p in src_paths - dst_paths]
         self.dst_only = [dst_map[p] for p in dst_paths - src_paths]
 
-        # compare matching files
-        same_paths = [(src_map[p], dst_map[p]) for p in src_paths & dst_paths]
-        LOG.debug(f"Comparing {len(same_paths)} files with matching paths...")
+        # compare matching files: handle case mismatches up front (pure in-memory)
+        to_hash: list[tuple[GitFile, P4File]] = []
+        for p in src_paths & dst_paths:
+            src, dst = src_map[p], dst_map[p]
+            if src.relative_path != dst.relative_path:
+                self.case_mismatch.append((src, dst))
+                LOG.warning(f"Case-only change: {dst.relative_path} -> {src.relative_path}")
+            else:
+                to_hash.append((src, dst))
 
-        with ThreadPoolExecutor(max_workers=MAX_CPU_COUNT) as executor:
-            for i, result in enumerate(executor.map(self.compare_matching, same_paths)):
-                case_differs, content_differs, src, dst = result
-                if case_differs:
-                    self.case_mismatch.append((src, dst))
-                elif content_differs:
-                    self.changed.append((src, dst))
-                if i > 0 and i % 50000 == 0:
-                    LOG.debug(f"Comparing [{i}/{len(same_paths)}]")
+        total_matching = len(to_hash) + len(self.case_mismatch)
+        LOG.debug(f"Comparing {total_matching} files with matching paths...")
+
+        if to_hash and self.compare_contents:
+            # Batch small files to cut ThreadPoolExecutor Future/lock overhead;
+            # dispatch large files individually first (largest first) so a huge binary doesn't stall the tail.
+            large_threshold = 16 * 1024 * 1024  # 16 MB
+            batch_size = 500
+            large_pairs: list[tuple[GitFile, P4File]] = []
+            small_batches: list[list[tuple[GitFile, P4File]]] = []
+            small_batch: list[tuple[GitFile, P4File]] = []
+            for pair in to_hash:
+                if int(pair[1].file_size) >= large_threshold:
+                    large_pairs.append(pair)
+                else:
+                    small_batch.append(pair)
+                    if len(small_batch) >= batch_size:
+                        small_batches.append(small_batch)
+                        small_batch = []
+            if small_batch:
+                small_batches.append(small_batch)
+
+            large_pairs.sort(key=lambda pair: int(pair[1].file_size), reverse=True)
+            batches = [[pair] for pair in large_pairs] + small_batches
+
+            completed = len(self.case_mismatch)
+            last_log = start
+            progress_interval = 5.0
+            with ThreadPoolExecutor(max_workers=MAX_CPU_COUNT) as executor:
+                futures = [executor.submit(self.compare_batch, batch) for batch in batches]
+                for fut in as_completed(futures):
+                    batch_changed, batch_count = fut.result()
+                    if batch_changed:
+                        self.changed.extend(batch_changed)
+                    completed += batch_count
+                    now = time.perf_counter()
+                    if now - last_log >= progress_interval and completed < total_matching:
+                        pct = (completed / total_matching) * 100
+                        LOG.debug(f"Comparing [{completed}/{total_matching}] ({pct:.1f}%)")
+                        last_log = now
 
         end = time.perf_counter()
         LOG.debug(f"Finished comparison ({end - start:.1f}s)")
 
     @staticmethod
-    def compare_matching(src_and_dst: tuple[GitFile, P4File]) -> tuple[bool, bool, GitFile, P4File]:
-        # check for differences in case
-        src, dst = src_and_dst
-        if src.relative_path != dst.relative_path:
-            return True, False, src, dst
+    def compare_batch(
+        batch: list[tuple[GitFile, P4File]],
+    ) -> tuple[list[tuple[GitFile, P4File]], int]:
+        changed: list[tuple[GitFile, P4File]] = []
+        for src, dst in batch:
+            # quick check size (binary files only, since line endings can affect this)
+            if "binary" in dst.head_type:
+                size = os.stat(src.full_path).st_size
+                if str(size) != dst.file_size:
+                    changed.append((src, dst))
+                    continue
 
-        # quick check size (binary files only, since line endings can affect this)
-        if dst.head_type.startswith("binary"):
-            size = os.stat(src.full_path).st_size
-            if str(size) != dst.file_size:
-                return False, True, src, dst
-
-        # compute and check digest
-        src.compute_digest(dst.head_type)
-        if src.digest != dst.digest:
-            return False, True, src, dst
-
-        # same contents
-        return False, False, src, dst
+            # compute and check digest
+            src.compute_digest(dst.head_type)
+            if src.digest != dst.digest:
+                changed.append((src, dst))
+        return changed, len(batch)
 
     def has_difference(self) -> bool:
         return bool(self.changed or self.src_only or self.dst_only or self.case_mismatch)
@@ -425,8 +506,11 @@ class P4GitFileDiff(object):
     def log_diff(self):
         SRC_LOG.info(f"Source only: {len(self.src_only)}")
         DST_LOG.info(f"Destination only: {len(self.dst_only)}")
-        LOG.info(f"Case mismatch: {len(self.case_mismatch)}")
-        LOG.info(f"Content Changed: {len(self.changed)}")
+        LOG.warning(f"Case-only change: {len(self.case_mismatch)}")
+        if self.compare_contents:
+            LOG.info(f"Content Changed: {len(self.changed)}")
+        else:
+            LOG.info("Content Changed: (skipped for dry-run)")
 
 
 def load_toml_config(file_path: str) -> dict:
@@ -447,6 +531,8 @@ class P4HarmonizeGit(object):
         self.config = load_toml_config(config_file)
         self.src_ignore = self.config["source"].get("ignore", self.default_src_ignore)
         self.dst_ignore = self.config["destination"].get("ignore", self.default_dst_ignore)
+        self._src_ignore_re = _compile_ignore_patterns(self.src_ignore)
+        self._dst_ignore_re = _compile_ignore_patterns(self.dst_ignore)
         self._p4util = None
         self.p4_info = None
         self.dry_run = dry_run
@@ -515,6 +601,8 @@ class P4HarmonizeGit(object):
             "fstat",
             "-T depotFile,clientFile,headAction,headChange,headType,fileSize,digest",
             "-Ol",
+            "-F",
+            "^headAction=delete & ^headAction=move/delete & ^headAction=purge & ^headAction=archive",
             depot_path,
         ]
         fstats = self.p4util.run(args, True)
@@ -538,7 +626,8 @@ class P4HarmonizeGit(object):
                 sys.exit(1)
 
         client_root = self.config["destination"]["root"]
-        return [P4File(fstat, client_root) for fstat in fstats]
+        stream = self.config["destination"]["stream"]
+        return [P4File(fstat, client_root, stream=stream) for fstat in fstats]
 
     def ensure_dst_p4_client_doesnt_exist(self):
         client_name = self.config["destination"]["p4client"]
@@ -562,16 +651,10 @@ class P4HarmonizeGit(object):
         self.p4util.run(["client", "-df", p4client])
 
     def should_ignore_src(self, src: GitFile):
-        for pattern in self.src_ignore:
-            if fnmatch.fnmatch(src.relative_path, pattern):
-                return True
-        return False
+        return bool(self._src_ignore_re and self._src_ignore_re.match(src.relative_path))
 
     def should_ignore_dst(self, dst: P4File):
-        for pattern in self.dst_ignore:
-            if fnmatch.fnmatch(dst.relative_path, pattern):
-                return True
-        return False
+        return bool(self._dst_ignore_re and self._dst_ignore_re.match(dst.relative_path))
 
     def get_src_files(self) -> list[GitFile]:
         src_files = self.list_git_files()
@@ -597,7 +680,7 @@ class P4HarmonizeGit(object):
         DST_LOG.info(f"Found {len(dst_files)} total destination files (after ignores)")
 
         # calculate the actual difference (src only, dst only, changed, etc.)
-        return P4GitFileDiff(src_files, dst_files)
+        return P4GitFileDiff(src_files, dst_files, compare_contents=not self.dry_run)
 
     def run_validate(self):
         """
@@ -633,8 +716,6 @@ class P4HarmonizeGit(object):
         self.create_dest_p4_client()
 
         diff = self.get_diff()
-        if self.dry_run:
-            LOG.info("Note that comparison stats will be incorrect during dry-run!")
         diff.log_diff()
 
         if not diff.has_difference():
@@ -652,8 +733,34 @@ class P4HarmonizeGit(object):
         files_to_copy = files_to_add + files_to_edit
 
         DST_LOG.info(f"Copying {len(files_to_copy)} files to destination workspace...")
-        with ThreadPoolExecutor(max_workers=MAX_CPU_COUNT) as executor:
-            list(executor.map(self.copy_file_to_dst, files_to_copy))
+        if not self.dry_run and files_to_copy:
+            start_time = time.perf_counter()
+
+            dst_root = self.config["destination"]["root"].replace("\\", "/").rstrip("/")
+            copy_pairs = [(src.full_path, f"{dst_root}/{src.relative_path}") for src in files_to_copy]
+
+            # make unique parent directories up-front
+            for d in {os.path.dirname(dst_path) for _, dst_path in copy_pairs}:
+                os.makedirs(d, exist_ok=True)
+
+            batch_size = 200
+            copy_batches = [copy_pairs[i : i + batch_size] for i in range(0, len(copy_pairs), batch_size)]
+            total_copy = len(copy_pairs)
+            copied = 0
+            progress_interval = 5.0
+            last_log_time = start_time
+
+            with ThreadPoolExecutor(max_workers=MAX_CPU_COUNT) as executor:
+                futures = [executor.submit(self._copy_batch, batch) for batch in copy_batches]
+                for fut in as_completed(futures):
+                    copied += fut.result()
+                    now = time.perf_counter()
+                    if now - last_log_time >= progress_interval and copied < total_copy:
+                        pct = (copied / total_copy) * 100
+                        DST_LOG.debug(f"Copying [{copied}/{total_copy}] ({pct:.1f}%)")
+                        last_log_time = now
+
+            DST_LOG.debug(f"Finished copying ({time.perf_counter() - start_time:.1f}s)")
 
         # mark files for delete (`dst_only`, as well as `case_mismatch` on a case-insensitive server)
         files_to_delete = {dst.client_path for dst in diff.dst_only}
@@ -678,14 +785,11 @@ class P4HarmonizeGit(object):
             else:
                 # mark case mismatches for delete, and require a re-run of this tool
                 DST_LOG.warning(
-                    "Found files that differ in case-only, but the destination server is case insensitive. "
-                    "Perforce can't fix case issues on a case insensitive server in one submit. "
-                    "The mismatching files will be staged for delete. After submitting, re-run this tool "
-                    "to re-add the deleted files with the correct case. "
+                    "Found files differing in case only, but the p4 server is case insensitive, "
+                    "and can't update the case in one submit. The mismatching files will be staged for delete. "
+                    "After submitting, re-run this tool to add back the deleted files with the correct case. "
                     "See https://portal.perforce.com/s/article/3448 for more details."
                 )
-                for src, dst in diff.case_mismatch:
-                    LOG.debug(f"Case change: {dst.relative_path} -> {src.relative_path}")
                 files_to_delete.update({dst.client_path for src, dst in diff.case_mismatch})
 
         if files_to_delete:
@@ -700,9 +804,6 @@ class P4HarmonizeGit(object):
             paths = [escape_p4_path(self.get_dst_path(f)) for f in files_to_edit]
             self.p4util.cmd_batch(["edit", "-c", change_id], paths, "p4harmonize_git_edit_")
 
-        # revert unchanged files
-        self.p4util.run(["revert", "-a", "-c", change_id])
-
         self.post_run(diff)
 
         end = time.perf_counter()
@@ -713,11 +814,17 @@ class P4HarmonizeGit(object):
     def get_dst_path(self, src: GitFile) -> str:
         return os.path.join(self.config["destination"]["root"], src.relative_path).replace("\\", "/")
 
+    @staticmethod
+    def _copy_batch(pairs: list[tuple[str, str]]) -> int:
+        for src_path, dst_path in pairs:
+            shutil.copyfile(src_path, dst_path, follow_symlinks=False)
+        return len(pairs)
+
     def copy_file_to_dst(self, src: GitFile):
         dst_path = self.get_dst_path(src)
         if not self.dry_run:
             os.makedirs(os.path.dirname(dst_path), exist_ok=True)
-            shutil.copy2(src.full_path, dst_path, follow_symlinks=False)
+            shutil.copyfile(src.full_path, dst_path, follow_symlinks=False)
 
     def clean(self):
         """
@@ -730,6 +837,8 @@ class P4HarmonizeGit(object):
         if os.path.isdir(dest_root):
             DST_LOG.info(f"Deleting destination root: {dest_root}")
             if not self.dry_run:
+                start = time.perf_counter()
+
                 def on_rm_error(func, path, exc):
                     if isinstance(exc, PermissionError):
                         os.chmod(path, stat.S_IWRITE)
@@ -738,6 +847,7 @@ class P4HarmonizeGit(object):
                         raise exc
 
                 shutil.rmtree(dest_root, onexc=on_rm_error)
+                DST_LOG.debug(f"Deleted destination root ({time.perf_counter() - start:.1f}s)")
         else:
             DST_LOG.info(f"Destination root not found: {dest_root}")
 
