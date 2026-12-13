@@ -92,6 +92,20 @@ def add_log_file(log_file: str) -> logging.FileHandler:
 MAX_CPU_COUNT = os.cpu_count() or 8
 
 
+def escape_p4_path(path: str) -> str:
+    """
+    Escape Perforce special/wildcard characters (%, @, #, *) in a file path.
+    """
+    return path.replace("%", "%25").replace("@", "%40").replace("#", "%23").replace("*", "%2A")
+
+
+def unescape_p4_path(path: str) -> str:
+    """
+    Unescape Perforce special/wildcard characters (%40, %23, %2A, %25) in a file path.
+    """
+    return path.replace("%40", "@").replace("%23", "#").replace("%2A", "*").replace("%25", "%")
+
+
 def compute_digest(path: str, file_type: str) -> str:
     """
     Compute the MD5 digest of a file, knowing its expected type (e.g. from perforce).
@@ -656,8 +670,10 @@ class P4HarmonizeGit(object):
                 # check out, move in metadata (-k since workspace was flushed without syncing),
                 # and copy the source file so both casing and any content changes are staged
                 for src, dst in diff.case_mismatch:
-                    self.p4util.run(["edit", "-k", "-c", change_id, dst.client_path])
-                    self.p4util.run(["move", "-k", "-c", change_id, dst.client_path, self.get_dst_path(src)])
+                    src_escaped = escape_p4_path(dst.client_path)
+                    dst_escaped = escape_p4_path(self.get_dst_path(src))
+                    self.p4util.run(["edit", "-k", "-c", change_id, src_escaped])
+                    self.p4util.run(["move", "-k", "-c", change_id, src_escaped, dst_escaped])
                     self.copy_file_to_dst(src)
             else:
                 # mark case mismatches for delete, and require a re-run of this tool
@@ -673,14 +689,15 @@ class P4HarmonizeGit(object):
                 files_to_delete.update({dst.client_path for src, dst in diff.case_mismatch})
 
         if files_to_delete:
-            self.p4util.cmd_batch(["delete", "-c", change_id], files_to_delete, "p4harmonize_git_delete_")
+            paths = [escape_p4_path(p) for p in files_to_delete]
+            self.p4util.cmd_batch(["delete", "-c", change_id], paths, "p4harmonize_git_delete_")
 
         # check out files
         if files_to_add:
             paths = [self.get_dst_path(f) for f in files_to_add]
-            self.p4util.cmd_batch(["add", "-c", change_id], paths, "p4harmonize_git_add_")
+            self.p4util.cmd_batch(["add", "-f", "-c", change_id], paths, "p4harmonize_git_add_")
         if files_to_edit:
-            paths = [self.get_dst_path(f) for f in files_to_edit]
+            paths = [escape_p4_path(self.get_dst_path(f)) for f in files_to_edit]
             self.p4util.cmd_batch(["edit", "-c", change_id], paths, "p4harmonize_git_edit_")
 
         # revert unchanged files
@@ -810,7 +827,9 @@ class P4SegmentUtil(object):
         # Gather files whose contents match the pattern
         matches = []
         for entry in text_entries:
-            client_path = entry.get("clientFile").replace(f"//{segment_cfg['p4client']}/", f"{client_root}/")
+            client_path = unescape_p4_path(
+                entry.get("clientFile").replace(f"//{segment_cfg['p4client']}/", f"{client_root}/")
+            )
             if not client_path or not os.path.exists(client_path):
                 continue
 
@@ -825,7 +844,7 @@ class P4SegmentUtil(object):
                 continue
 
             if regex.search(content):
-                matches.append(client_path)
+                matches.append(escape_p4_path(client_path))
 
         if not matches:
             DST_LOG.info("No opened files matched segment pattern; nothing to move")

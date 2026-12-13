@@ -494,6 +494,84 @@ class TestHarmonize(unittest.TestCase):
         finally:
             p4.disconnect()
 
+    def test_p4_special_characters(self):
+        server, repo, _dst_root, client, cfg = self._setup_env(case_sensitive=True)
+
+        # Files with Perforce wildcard/revision characters: @, #, %
+        self._write_and_commit(
+            repo,
+            {
+                "icons/Icon@2x.png": b"\x89PNG\r\n\x1a\nv1",
+                "notes/item#1.txt": b"STUDIO_MARKER v1\n",
+                "data/100%valid.txt": b"percent v1\n",
+                "dir/case@2x.txt": b"case content\n",
+            },
+            "Initial special chars",
+        )
+
+        # 1. Add all special-char files and test segment on item#1.txt
+        p4h = P4HarmonizeGit(str(cfg))
+        p4h.run()
+
+        opened = server.list_opened(client)
+        actions = {o["depotFile"]: o["action"] for o in opened}
+        self.assertEqual(
+            actions,
+            {
+                f"{server.stream}/icons/Icon%402x.png": "add",
+                f"{server.stream}/notes/item%231.txt": "add",
+                f"{server.stream}/data/100%25valid.txt": "add",
+                f"{server.stream}/dir/case%402x.txt": "add",
+            },
+        )
+
+        seg = P4SegmentUtil(str(cfg))
+        seg.segment()
+        p4 = server.connect(client=client)
+        try:
+            changes = p4.run("changes", "-s", "pending", "-c", client)
+            seg_cls = [c for c in changes if "Segment" in c["desc"]]
+            self.assertEqual(len(seg_cls), 1)
+            seg_cl_id = seg_cls[0]["change"]
+        finally:
+            p4.disconnect()
+        self.assertEqual(
+            {o["depotFile"] for o in server.list_opened(client, change=seg_cl_id)},
+            {f"{server.stream}/notes/item%231.txt"},
+        )
+        server.submit_pending_changelists(client)
+
+        # 2. Edit, delete, and case-move special-char files
+        (repo / "icons/Icon@2x.png").unlink()
+        _run_git(repo, "mv", "dir/case@2x.txt", "dir/case@2x.tmp")
+        _run_git(repo, "mv", "dir/case@2x.tmp", "dir/Case@2x.txt")
+        self._write_and_commit(
+            repo,
+            {
+                "notes/item#1.txt": b"STUDIO_MARKER v2\n",
+                "data/100%valid.txt": b"percent v2\n",
+            },
+            "Edit, delete, case-move special chars",
+        )
+
+        p4h.clean()
+        p4h2 = P4HarmonizeGit(str(cfg))
+        p4h2.run()
+
+        opened = server.list_opened(client)
+        actions = {o["depotFile"]: o["action"] for o in opened}
+        self.assertEqual(
+            actions,
+            {
+                f"{server.stream}/icons/Icon%402x.png": "delete",
+                f"{server.stream}/notes/item%231.txt": "edit",
+                f"{server.stream}/data/100%25valid.txt": "edit",
+                f"{server.stream}/dir/case%402x.txt": "move/delete",
+                f"{server.stream}/dir/Case%402x.txt": "move/add",
+            },
+        )
+        server.submit_pending_changelists(client)
+
 
 if __name__ == "__main__":
     unittest.main()
